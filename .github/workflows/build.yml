@@ -1,0 +1,145 @@
+name: Build APK
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v4
+
+      # Finds the project even if the zip was uploaded with an extra folder around it.
+      - name: Find the project folder
+        id: proj
+        shell: bash
+        run: |
+          dir=""
+          if [ -f settings.gradle.kts ]; then
+            dir="."
+          else
+            found=$(find . -maxdepth 3 -name settings.gradle.kts -not -path "*/node_modules/*" | head -1)
+            [ -n "$found" ] && dir=$(dirname "$found")
+          fi
+          if [ -z "$dir" ] || [ ! -f "$dir/build.gradle.kts" ] || [ ! -f "$dir/app/build.gradle.kts" ]; then
+            echo "::error::Could not find settings.gradle.kts, build.gradle.kts and app/build.gradle.kts. Upload the CONTENTS of the project folder to the repo root."
+            exit 1
+          fi
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          echo "Project found in: $dir"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK pieces
+        shell: bash
+        run: |
+          export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKM=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1)
+          if [ -z "$SDKM" ]; then
+            echo "::error::sdkmanager not found in $ANDROID_HOME"
+            exit 1
+          fi
+          if [ ! -d "$ANDROID_HOME/platforms/android-34" ] || [ ! -d "$ANDROID_HOME/build-tools/34.0.0" ]; then
+            yes | "$SDKM" --sdk_root="$ANDROID_HOME" --licenses > /dev/null 2>&1 || true
+            "$SDKM" --sdk_root="$ANDROID_HOME" "platforms;android-34" "build-tools;34.0.0"
+          else
+            echo "Android SDK 34 already on the runner"
+          fi
+          echo "sdk.dir=$ANDROID_HOME" > "${{ steps.proj.outputs.dir }}/local.properties"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+
+      # JitPack keeps what it built, so this is normally one quick check (at most ~40 s per library, never fails the job).
+      - name: Wake up JitPack
+        shell: bash
+        run: |
+          for url in \
+            "com/github/MuntashirAkon/libadb-android/3.1.1/libadb-android-3.1.1.pom" \
+            "com/github/MuntashirAkon/spake2-android/2.2.1/spake2-android-2.2.1.pom"; do
+            for i in 1 2 3 4; do
+              code=$(curl -s -L -o /dev/null -w "%{http_code}" --max-time 10 "https://jitpack.io/$url" || echo 000)
+              echo "$url try $i: HTTP $code"
+              if [ "$code" = "200" ]; then break; fi
+              sleep 10
+            done
+          done
+          exit 0
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      # One build, capped at 7 minutes. It is run again (capped at 4 minutes) ONLY when a download failed,
+      # a code error is shown at once and never retried. The whole job is capped at 12 minutes.
+      - name: Build debug APK
+        shell: bash
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          set -o pipefail
+          OPTS="--no-daemon --console=plain --stacktrace -Pkotlin.compiler.execution.strategy=in-process -Dorg.gradle.internal.http.connectionTimeout=30000 -Dorg.gradle.internal.http.socketTimeout=30000"
+          if timeout 7m gradle assembleDebug $OPTS 2>&1 | tee build.log; then exit 0; fi
+          if grep -qE "Could not resolve|Could not GET|Could not download|Read timed out|Connection (reset|timed out)|Premature end" build.log; then
+            echo "=== A download failed, trying once more ==="
+            timeout 4m gradle assembleDebug $OPTS 2>&1 | tee -a build.log && exit 0
+          fi
+          exit 1
+
+      - name: Show the errors at the top of the run page
+        if: failure()
+        shell: bash
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          {
+            echo "## Build failed. First errors:"
+            echo '```'
+            if [ -f build.log ]; then
+              grep -E "^e: |error:|What went wrong|Execution failed|AAPT|Unresolved|Could not" -A4 build.log | head -90 || true
+            else
+              echo "No build.log was created - the build did not start. Check the earlier steps."
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save the full build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: ${{ steps.proj.outputs.dir }}/build.log
+          if-no-files-found: ignore
+
+      - name: Name the APK
+        shell: bash
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          apk=$(ls app/build/outputs/apk/debug/*.apk | head -1)
+          cp "$apk" LuminFish.apk
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: LuminFish-apk
+          path: ${{ steps.proj.outputs.dir }}/LuminFish.apk
+
+      - name: Publish a release you can download on your phone
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Lumin Fish build ${{ github.run_number }}
+          files: ${{ steps.proj.outputs.dir }}/LuminFish.apk
